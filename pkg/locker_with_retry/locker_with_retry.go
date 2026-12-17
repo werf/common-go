@@ -45,7 +45,7 @@ func (locker *LockerWithRetry) Acquire(lockName string, opts lockgate.AcquireOpt
 }
 
 func (locker *LockerWithRetry) Release(lock lockgate.LockHandle) (err error) {
-	executeWithRetry(locker.Ctx, locker.Options.MaxAcquireAttempts, func() error {
+	executeWithRetry(locker.Ctx, locker.Options.MaxReleaseAttempts, func() error {
 		err = locker.Locker.Release(lock)
 		if err != nil {
 			msg := fmt.Sprintf("ERROR: unable to release lock %s %s: %s\n", lock.UUID, lock.LockName, err)
@@ -55,10 +55,23 @@ func (locker *LockerWithRetry) Release(lock lockgate.LockHandle) (err error) {
 				logboek.Context(locker.Ctx).Error().LogF(msg)
 			}
 		}
+
+		if isLostLeaseErr(err) {
+			// Stop retrying: the lease is gone, so no attempt can release it.
+			return nil
+		}
+
 		return err
 	}, locker.Options)
 
 	return
+}
+
+// isLostLeaseErr matches the errors of the lockgate distributed locker for a lease that another
+// process took or released. Lockgate matches them by text too, as they cross its HTTP API as text;
+// importing its distributed_locker package would pull the Kubernetes client into this module.
+func isLostLeaseErr(err error) bool {
+	return err != nil && (err.Error() == "lock already leased" || err.Error() == "no existing lock lease found")
 }
 
 func executeWithRetry(ctx context.Context, maxAttempts int, executeFunc func() error, opts LockerWithRetryOptions) {
