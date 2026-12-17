@@ -2,6 +2,7 @@ package locker_with_retry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -68,18 +69,28 @@ func (locker *LockerWithRetry) Release(lock lockgate.LockHandle) (err error) {
 }
 
 // isLostLeaseErr matches the errors of the lockgate distributed locker for a lease that another
-// process took or released. Lockgate matches them by text too, as they cross its HTTP API as text;
-// importing its distributed_locker package would pull the Kubernetes client into this module.
+// process took or released, also when the locker wraps them (nelm does). Lockgate matches them by
+// text too, as they cross its HTTP API as text; importing its distributed_locker package would pull
+// the Kubernetes client into this module.
 func isLostLeaseErr(err error) bool {
-	return err != nil && (err.Error() == "lock already leased" || err.Error() == "no existing lock lease found")
+	for ; err != nil; err = errors.Unwrap(err) {
+		if msg := err.Error(); msg == "lock already leased" || msg == "no existing lock lease found" {
+			return true
+		}
+	}
+
+	return false
 }
+
+// sleep is replaced in tests.
+var sleep = time.Sleep
 
 func executeWithRetry(ctx context.Context, maxAttempts int, executeFunc func() error, opts LockerWithRetryOptions) {
 	attempt := 1
 
 executeAttempt:
 	if err := executeFunc(); err != nil {
-		if attempt == maxAttempts {
+		if attempt >= maxAttempts {
 			return
 		}
 
@@ -90,7 +101,7 @@ executeAttempt:
 		} else {
 			logboek.Context(ctx).Warn().LogF(msg)
 		}
-		time.Sleep(time.Duration(seconds) * time.Second)
+		sleep(time.Duration(seconds) * time.Second)
 
 		attempt += 1
 		goto executeAttempt
