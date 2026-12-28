@@ -13,16 +13,16 @@ import (
 var werfHomeDir string
 
 func WerfHomeDir() (string, error) {
-	if werfHomeDir == "" {
-		userHomeDir, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("get user home dir: %w", err)
-		}
-
-		werfHomeDir = filepath.Join(userHomeDir, ".werf")
+	if werfHomeDir != "" {
+		return werfHomeDir, nil
 	}
 
-	return werfHomeDir, nil
+	userHomeDir, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("get user home dir: %w", err)
+	}
+
+	return filepath.Join(userHomeDir, ".werf"), nil
 }
 
 func SetWerfHomeDir(dir string) {
