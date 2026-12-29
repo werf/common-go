@@ -1,6 +1,7 @@
 package locker_with_retry
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -11,69 +12,167 @@ import (
 	"github.com/werf/lockgate"
 )
 
-// releaseFailingLocker fails the first failCalls releases with releaseErr.
-type releaseFailingLocker struct {
-	releaseErr   error
-	failCalls    int
-	releaseCalls int
+// fakeLocker fails the first acquireFailCalls acquires and releaseFailCalls releases, and remembers
+// the context of the last acquire and release.
+type fakeLocker struct {
+	acquireErr       error
+	acquireFailCalls int
+	acquireCalls     int
+	acquireCtx       context.Context
+
+	releaseErr       error
+	releaseFailCalls int
+	releaseCalls     int
+	releaseCtx       context.Context
 }
 
-func (l *releaseFailingLocker) Acquire(string, lockgate.AcquireOptions) (bool, lockgate.LockHandle, error) {
+func (l *fakeLocker) Acquire(ctx context.Context, _ string, _ lockgate.AcquireOptions) (bool, lockgate.LockHandle, error) {
+	l.acquireCalls++
+	l.acquireCtx = ctx
+	if l.acquireCalls <= l.acquireFailCalls {
+		return false, lockgate.LockHandle{}, l.acquireErr
+	}
+
 	return true, lockgate.LockHandle{}, nil
 }
 
-func (l *releaseFailingLocker) Release(lockgate.LockHandle) error {
+func (l *fakeLocker) Release(ctx context.Context, _ lockgate.LockHandle) error {
 	l.releaseCalls++
-	if l.releaseCalls <= l.failCalls {
+	l.releaseCtx = ctx
+	if l.releaseCalls <= l.releaseFailCalls {
 		return l.releaseErr
 	}
 
 	return nil
 }
 
-func newTestLockerWithRetry(ctx SpecContext, locker lockgate.Locker, opts LockerWithRetryOptions) *LockerWithRetry {
+func newTestLockerWithRetry(locker lockgate.Locker, opts LockerWithRetryOptions) *LockerWithRetry {
 	opts.CustomLogErrFunc = func(string) {}
 	opts.CustomLogWarnFunc = func(string) {}
 
-	return NewLockerWithRetry(ctx, locker, opts)
+	return NewLockerWithRetry(locker, opts)
 }
 
-var _ = Describe("LockerWithRetry.Release", func() {
+var _ = Describe("LockerWithRetry", func() {
 	BeforeEach(func() {
-		DeferCleanup(func(s func(time.Duration)) { sleep = s }, sleep)
-		sleep = func(time.Duration) {}
+		DeferCleanup(func(s func(context.Context, time.Duration) error) { sleep = s }, sleep)
+		sleep = func(context.Context, time.Duration) error { return nil }
 	})
 
-	DescribeTable("does not retry releasing a lost lease",
-		func(ctx SpecContext, releaseErr error) {
-			locker := &releaseFailingLocker{releaseErr: releaseErr, failCalls: 100}
-			lockerWithRetry := newTestLockerWithRetry(ctx, locker, LockerWithRetryOptions{MaxAcquireAttempts: 10, MaxReleaseAttempts: 10})
+	Describe("Acquire", func() {
+		It("passes the context to the locker", func(ctx SpecContext) {
+			locker := &fakeLocker{}
+			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxAcquireAttempts: 3})
 
-			Expect(lockerWithRetry.Release(lockgate.LockHandle{})).To(MatchError(releaseErr))
+			acquired, _, err := lockerWithRetry.Acquire(ctx, "lock", lockgate.AcquireOptions{})
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(acquired).To(BeTrue())
+			Expect(locker.acquireCtx).To(BeIdenticalTo(ctx))
+		})
+
+		It("stops retrying when the context is done while sleeping between attempts", func(ctx SpecContext) {
+			cancellableCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			locker := &fakeLocker{acquireErr: errors.New("connection refused"), acquireFailCalls: 100}
+			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxAcquireAttempts: 3})
+			sleep = func(ctx context.Context, _ time.Duration) error {
+				cancel()
+				return ctx.Err()
+			}
+
+			_, _, err := lockerWithRetry.Acquire(cancellableCtx, "lock", lockgate.AcquireOptions{})
+
+			Expect(err).To(MatchError(context.Canceled))
+			Expect(locker.acquireCalls).To(Equal(1))
+		})
+
+		It("does not call the locker when the context is done", func(ctx SpecContext) {
+			cancellableCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			locker := &fakeLocker{acquireErr: errors.New("connection refused"), acquireFailCalls: 100}
+			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxAcquireAttempts: 3})
+
+			_, _, err := lockerWithRetry.Acquire(cancellableCtx, "lock", lockgate.AcquireOptions{})
+
+			Expect(err).To(MatchError(context.Canceled))
+			Expect(locker.acquireCalls).To(BeZero())
+		})
+	})
+
+	Describe("Release", func() {
+		DescribeTable("does not retry releasing a lost lease",
+			func(ctx SpecContext, releaseErr error) {
+				locker := &fakeLocker{releaseErr: releaseErr, releaseFailCalls: 100}
+				lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxAcquireAttempts: 10, MaxReleaseAttempts: 10})
+
+				Expect(lockerWithRetry.Release(ctx, lockgate.LockHandle{})).To(MatchError(releaseErr))
+				Expect(locker.releaseCalls).To(Equal(1))
+			},
+			Entry("when another process took the lock", errors.New("lock already leased")),
+			Entry("when the lock record is gone", errors.New("no existing lock lease found")),
+			Entry("when the error is wrapped", fmt.Errorf("release lock: %w", errors.New("lock already leased"))),
+		)
+
+		It("retries other errors until the release succeeds", func(ctx SpecContext) {
+			locker := &fakeLocker{releaseErr: errors.New("connection refused"), releaseFailCalls: 1}
+			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxAcquireAttempts: 1, MaxReleaseAttempts: 3})
+
+			Expect(lockerWithRetry.Release(ctx, lockgate.LockHandle{})).To(Succeed())
+			Expect(locker.releaseCalls).To(Equal(2))
+		})
+
+		DescribeTable("makes at most MaxReleaseAttempts attempts",
+			func(ctx SpecContext, maxReleaseAttempts, expectedCalls int) {
+				locker := &fakeLocker{releaseErr: errors.New("connection refused"), releaseFailCalls: 100}
+				lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxAcquireAttempts: 10, MaxReleaseAttempts: maxReleaseAttempts})
+
+				Expect(lockerWithRetry.Release(ctx, lockgate.LockHandle{})).To(MatchError("connection refused"))
+				Expect(locker.releaseCalls).To(Equal(expectedCalls))
+			},
+			Entry("when the limit is set", 3, 3),
+			Entry("when the limit is not set", 0, 1),
+		)
+
+		It("passes the context to the locker", func(ctx SpecContext) {
+			locker := &fakeLocker{}
+			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxReleaseAttempts: 3})
+
+			Expect(lockerWithRetry.Release(ctx, lockgate.LockHandle{})).To(Succeed())
+			Expect(locker.releaseCtx).To(BeIdenticalTo(ctx))
+		})
+
+		It("stops retrying when the context is done while sleeping between attempts", func(ctx SpecContext) {
+			cancellableCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			locker := &fakeLocker{releaseErr: errors.New("connection refused"), releaseFailCalls: 100}
+			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxReleaseAttempts: 3})
+			sleep = func(ctx context.Context, _ time.Duration) error {
+				cancel()
+				return ctx.Err()
+			}
+
+			Expect(lockerWithRetry.Release(cancellableCtx, lockgate.LockHandle{})).To(MatchError(context.Canceled))
 			Expect(locker.releaseCalls).To(Equal(1))
-		},
-		Entry("when another process took the lock", errors.New("lock already leased")),
-		Entry("when the lock record is gone", errors.New("no existing lock lease found")),
-		Entry("when the error is wrapped", fmt.Errorf("release lock: %w", errors.New("lock already leased"))),
-	)
+		})
 
-	It("retries other errors until the release succeeds", func(ctx SpecContext) {
-		locker := &releaseFailingLocker{releaseErr: errors.New("connection refused"), failCalls: 1}
-		lockerWithRetry := newTestLockerWithRetry(ctx, locker, LockerWithRetryOptions{MaxAcquireAttempts: 1, MaxReleaseAttempts: 3})
+		It("does not call the locker when the context is done", func(ctx SpecContext) {
+			cancellableCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			locker := &fakeLocker{releaseErr: errors.New("connection refused"), releaseFailCalls: 100}
+			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxReleaseAttempts: 3})
 
-		Expect(lockerWithRetry.Release(lockgate.LockHandle{})).To(Succeed())
-		Expect(locker.releaseCalls).To(Equal(2))
+			Expect(lockerWithRetry.Release(cancellableCtx, lockgate.LockHandle{})).To(MatchError(context.Canceled))
+			Expect(locker.releaseCalls).To(BeZero())
+		})
 	})
 
-	DescribeTable("makes at most MaxReleaseAttempts attempts",
-		func(ctx SpecContext, maxReleaseAttempts, expectedCalls int) {
-			locker := &releaseFailingLocker{releaseErr: errors.New("connection refused"), failCalls: 100}
-			lockerWithRetry := newTestLockerWithRetry(ctx, locker, LockerWithRetryOptions{MaxAcquireAttempts: 10, MaxReleaseAttempts: maxReleaseAttempts})
+	Describe("sleepWithContext", func() {
+		It("returns as soon as the context is done", func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
 
-			Expect(lockerWithRetry.Release(lockgate.LockHandle{})).To(MatchError("connection refused"))
-			Expect(locker.releaseCalls).To(Equal(expectedCalls))
-		},
-		Entry("when the limit is set", 3, 3),
-		Entry("when the limit is not set", 0, 1),
-	)
+			Expect(sleepWithContext(ctx, time.Hour)).To(MatchError(context.Canceled))
+		})
+	})
 })

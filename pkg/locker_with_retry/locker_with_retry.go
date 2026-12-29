@@ -14,7 +14,6 @@ import (
 type LockerWithRetry struct {
 	Locker  lockgate.Locker
 	Options LockerWithRetryOptions
-	Ctx     context.Context
 }
 
 type LockerWithRetryOptions struct {
@@ -24,48 +23,34 @@ type LockerWithRetryOptions struct {
 	CustomLogErrFunc   func(msg string)
 }
 
-func NewLockerWithRetry(ctx context.Context, locker lockgate.Locker, opts LockerWithRetryOptions) *LockerWithRetry {
-	return &LockerWithRetry{Locker: locker, Options: opts, Ctx: ctx}
+func NewLockerWithRetry(locker lockgate.Locker, opts LockerWithRetryOptions) *LockerWithRetry {
+	return &LockerWithRetry{Locker: locker, Options: opts}
 }
 
-func (locker *LockerWithRetry) Acquire(lockName string, opts lockgate.AcquireOptions) (acquired bool, handle lockgate.LockHandle, err error) {
-	executeWithRetry(locker.Ctx, locker.Options.MaxAcquireAttempts, func() error {
-		acquired, handle, err = locker.Locker.Acquire(lockName, opts)
-		if err != nil {
-			msg := fmt.Sprintf("ERROR: unable to acquire lock %s: %s\n", lockName, err)
-			if locker.Options.CustomLogErrFunc != nil {
-				locker.Options.CustomLogErrFunc(msg)
-			} else {
-				logboek.Context(locker.Ctx).Error().LogF(msg)
-			}
+func (locker *LockerWithRetry) Acquire(ctx context.Context, lockName string, opts lockgate.AcquireOptions) (acquired bool, handle lockgate.LockHandle, err error) {
+	err = executeWithRetry(ctx, locker.Options.MaxAcquireAttempts, func() (error, bool) {
+		var attemptErr error
+		acquired, handle, attemptErr = locker.Locker.Acquire(ctx, lockName, opts)
+		if attemptErr != nil {
+			locker.Options.logErr(ctx, fmt.Sprintf("ERROR: unable to acquire lock %s: %s\n", lockName, attemptErr))
 		}
-		return err
+
+		return attemptErr, true
 	}, locker.Options)
 
 	return
 }
 
-func (locker *LockerWithRetry) Release(lock lockgate.LockHandle) (err error) {
-	executeWithRetry(locker.Ctx, locker.Options.MaxReleaseAttempts, func() error {
-		err = locker.Locker.Release(lock)
+func (locker *LockerWithRetry) Release(ctx context.Context, lock lockgate.LockHandle) error {
+	return executeWithRetry(ctx, locker.Options.MaxReleaseAttempts, func() (error, bool) {
+		err := locker.Locker.Release(ctx, lock)
 		if err != nil {
-			msg := fmt.Sprintf("ERROR: unable to release lock %s %s: %s\n", lock.UUID, lock.LockName, err)
-			if locker.Options.CustomLogErrFunc != nil {
-				locker.Options.CustomLogErrFunc(msg)
-			} else {
-				logboek.Context(locker.Ctx).Error().LogF(msg)
-			}
+			locker.Options.logErr(ctx, fmt.Sprintf("ERROR: unable to release lock %s %s: %s\n", lock.UUID, lock.LockName, err))
 		}
 
-		if isLostLeaseErr(err) {
-			// Stop retrying: the lease is gone, so no attempt can release it.
-			return nil
-		}
-
-		return err
+		// A lost lease cannot be released by any attempt.
+		return err, !isLostLeaseErr(err)
 	}, locker.Options)
-
-	return
 }
 
 // isLostLeaseErr matches the errors of the lockgate distributed locker for a lease that another
@@ -83,27 +68,54 @@ func isLostLeaseErr(err error) bool {
 }
 
 // sleep is replaced in tests.
-var sleep = time.Sleep
+var sleep = sleepWithContext
 
-func executeWithRetry(ctx context.Context, maxAttempts int, executeFunc func() error, opts LockerWithRetryOptions) {
-	attempt := 1
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 
-executeAttempt:
-	if err := executeFunc(); err != nil {
-		if attempt >= maxAttempts {
-			return
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// executeWithRetry runs attempt until it succeeds, until it asks not to be retried, until it has
+// been made maxAttempts times, or until ctx is done. It returns the error of the last attempt, or
+// an error wrapping ctx.Err() when ctx is done before the next attempt.
+func executeWithRetry(ctx context.Context, maxAttempts int, attempt func() (err error, retry bool), opts LockerWithRetryOptions) error {
+	for n := 1; ; n++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("stopped retrying: %w", err)
+		}
+
+		err, retry := attempt()
+		if err == nil || !retry || n >= maxAttempts {
+			return err
 		}
 
 		seconds := rand.Intn(10) // from 0 to 10 seconds
-		msg := fmt.Sprintf("Retrying in %d seconds (%d/%d) ...\n", seconds, attempt, maxAttempts)
-		if opts.CustomLogWarnFunc != nil {
-			opts.CustomLogWarnFunc(msg)
-		} else {
-			logboek.Context(ctx).Warn().LogF(msg)
+		opts.logWarn(ctx, fmt.Sprintf("Retrying in %d seconds (%d/%d) ...\n", seconds, n, maxAttempts))
+		if err := sleep(ctx, time.Duration(seconds)*time.Second); err != nil {
+			return fmt.Errorf("stopped retrying: %w", err)
 		}
-		sleep(time.Duration(seconds) * time.Second)
+	}
+}
 
-		attempt += 1
-		goto executeAttempt
+func (opts LockerWithRetryOptions) logWarn(ctx context.Context, msg string) {
+	if opts.CustomLogWarnFunc != nil {
+		opts.CustomLogWarnFunc(msg)
+	} else {
+		logboek.Context(ctx).Warn().LogF(msg)
+	}
+}
+
+func (opts LockerWithRetryOptions) logErr(ctx context.Context, msg string) {
+	if opts.CustomLogErrFunc != nil {
+		opts.CustomLogErrFunc(msg)
+	} else {
+		logboek.Context(ctx).Error().LogF(msg)
 	}
 }

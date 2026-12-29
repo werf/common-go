@@ -26,17 +26,17 @@ func (hl *HostLocker) Locker() lockgate.Locker {
 }
 
 func (hl *HostLocker) AcquireLock(ctx context.Context, lockName string, opts lockgate.AcquireOptions) (bool, lockgate.LockHandle, error) {
-	return hl.locker.Acquire(lockName, SetupDefaultOptions(ctx, opts))
+	return hl.locker.Acquire(ctx, lockName, SetupDefaultOptions(ctx, opts))
 }
 
-func (hl *HostLocker) ReleaseLock(lock lockgate.LockHandle) error {
-	return hl.locker.Release(lock)
+func (hl *HostLocker) ReleaseLock(ctx context.Context, lock lockgate.LockHandle) error {
+	return hl.locker.Release(ctx, lock)
 }
 
 // WithLock acquires host lock and executes callback opts.NonBlocking=false.
 // Be aware, if opts.NonBlocking=true it does "try lock", ignores lock's status and executes callback anyway.
 func (hl *HostLocker) WithLock(ctx context.Context, lockName string, opts lockgate.AcquireOptions, f func() error) error {
-	return lockgate.WithAcquire(hl.locker, lockName, SetupDefaultOptions(ctx, opts), func(_ bool) error {
+	return lockgate.WithAcquire(ctx, hl.locker, lockName, SetupDefaultOptions(ctx, opts), func(_ bool) error {
 		return f()
 	})
 }
