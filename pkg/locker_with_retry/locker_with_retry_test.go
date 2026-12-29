@@ -156,14 +156,33 @@ var _ = Describe("LockerWithRetry", func() {
 			Expect(locker.releaseCalls).To(Equal(1))
 		})
 
-		It("does not call the locker when the context is done", func(ctx SpecContext) {
+		It("reaches the locker even when the context is done, and does not retry", func(ctx SpecContext) {
 			cancellableCtx, cancel := context.WithCancel(ctx)
 			cancel()
 			locker := &fakeLocker{releaseErr: errors.New("connection refused"), releaseFailCalls: 100}
 			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxReleaseAttempts: 3})
 
+			err := lockerWithRetry.Release(cancellableCtx, lockgate.LockHandle{})
+
+			Expect(err).To(MatchError(context.Canceled))
+			Expect(err).To(MatchError(ContainSubstring("connection refused")))
+			Expect(locker.releaseCtx).To(BeIdenticalTo(cancellableCtx))
+			Expect(locker.releaseCalls).To(Equal(1))
+		})
+
+		It("does not announce a retry when the context is done", func(ctx SpecContext) {
+			cancellableCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			locker := &fakeLocker{releaseErr: errors.New("connection refused"), releaseFailCalls: 100}
+			var warnings []string
+			lockerWithRetry := NewLockerWithRetry(locker, LockerWithRetryOptions{
+				MaxReleaseAttempts: 3,
+				CustomLogWarnFunc:  func(msg string) { warnings = append(warnings, msg) },
+				CustomLogErrFunc:   func(string) {},
+			})
+
 			Expect(lockerWithRetry.Release(cancellableCtx, lockgate.LockHandle{})).To(MatchError(context.Canceled))
-			Expect(locker.releaseCalls).To(BeZero())
+			Expect(warnings).To(BeEmpty())
 		})
 	})
 

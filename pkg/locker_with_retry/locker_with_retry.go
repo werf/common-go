@@ -28,28 +28,33 @@ func NewLockerWithRetry(locker lockgate.Locker, opts LockerWithRetryOptions) *Lo
 }
 
 func (locker *LockerWithRetry) Acquire(ctx context.Context, lockName string, opts lockgate.AcquireOptions) (acquired bool, handle lockgate.LockHandle, err error) {
-	err = executeWithRetry(ctx, locker.Options.MaxAcquireAttempts, func() (error, bool) {
+	// An acquire the caller no longer waits for must not leave a lock behind.
+	if err := ctx.Err(); err != nil {
+		return false, lockgate.LockHandle{}, fmt.Errorf("acquire lock %s: %w", lockName, err)
+	}
+
+	err = executeWithRetry(ctx, locker.Options.MaxAcquireAttempts, func() (retry bool, err error) {
 		var attemptErr error
 		acquired, handle, attemptErr = locker.Locker.Acquire(ctx, lockName, opts)
 		if attemptErr != nil {
 			locker.Options.logErr(ctx, fmt.Sprintf("ERROR: unable to acquire lock %s: %s\n", lockName, attemptErr))
 		}
 
-		return attemptErr, true
+		return true, attemptErr
 	}, locker.Options)
 
 	return
 }
 
 func (locker *LockerWithRetry) Release(ctx context.Context, lock lockgate.LockHandle) error {
-	return executeWithRetry(ctx, locker.Options.MaxReleaseAttempts, func() (error, bool) {
-		err := locker.Locker.Release(ctx, lock)
+	return executeWithRetry(ctx, locker.Options.MaxReleaseAttempts, func() (retry bool, err error) {
+		err = locker.Locker.Release(ctx, lock)
 		if err != nil {
 			locker.Options.logErr(ctx, fmt.Sprintf("ERROR: unable to release lock %s %s: %s\n", lock.UUID, lock.LockName, err))
 		}
 
 		// A lost lease cannot be released by any attempt.
-		return err, !isLostLeaseErr(err)
+		return !isLostLeaseErr(err), err
 	}, locker.Options)
 }
 
@@ -83,25 +88,31 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 }
 
 // executeWithRetry runs attempt until it succeeds, until it asks not to be retried, until it has
-// been made maxAttempts times, or until ctx is done. It returns the error of the last attempt, or
-// an error wrapping ctx.Err() when ctx is done before the next attempt.
-func executeWithRetry(ctx context.Context, maxAttempts int, attempt func() (err error, retry bool), opts LockerWithRetryOptions) error {
+// been made maxAttempts times, or until ctx is done. The context is checked before a retry only: a
+// release must reach the locker even under a done context, as lockgate stops the lease renewals
+// there. It returns the error of the last attempt, or an error naming it and wrapping ctx.Err()
+// once ctx is done.
+func executeWithRetry(ctx context.Context, maxAttempts int, attempt func() (retry bool, err error), opts LockerWithRetryOptions) error {
 	for n := 1; ; n++ {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("stopped retrying: %w", err)
+		retry, attemptErr := attempt()
+		if attemptErr == nil || !retry || n >= maxAttempts {
+			return attemptErr
 		}
 
-		err, retry := attempt()
-		if err == nil || !retry || n >= maxAttempts {
-			return err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return stoppedRetryingErr(n, attemptErr, ctxErr)
 		}
 
 		seconds := rand.Intn(10) // from 0 to 10 seconds
 		opts.logWarn(ctx, fmt.Sprintf("Retrying in %d seconds (%d/%d) ...\n", seconds, n, maxAttempts))
 		if err := sleep(ctx, time.Duration(seconds)*time.Second); err != nil {
-			return fmt.Errorf("stopped retrying: %w", err)
+			return stoppedRetryingErr(n, attemptErr, err)
 		}
 	}
+}
+
+func stoppedRetryingErr(attempts int, attemptErr, ctxErr error) error {
+	return fmt.Errorf("stopped retrying after %d attempts, last error: %s: %w", attempts, attemptErr, ctxErr)
 }
 
 func (opts LockerWithRetryOptions) logWarn(ctx context.Context, msg string) {
