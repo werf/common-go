@@ -34,14 +34,23 @@ func (locker *LockerWithRetry) Acquire(ctx context.Context, lockName string, opt
 		return false, lockgate.LockHandle{}, fmt.Errorf("acquire lock %s: %w", lockName, err)
 	}
 
-	err = executeWithRetry(ctx, locker.Options.MaxAcquireAttempts, func() (retry bool, err error) {
+	var heldErr error
+	err = executeWithRetry(ctx, locker.Options.MaxAcquireAttempts, func() error {
 		acquired, handle, err = locker.Locker.Acquire(ctx, lockName, opts)
 		if err != nil {
 			locker.Options.logErr(ctx, fmt.Sprintf("ERROR: unable to acquire lock %s: %s\n", lockName, err))
 		}
+		// A handle returned with an error is held: it is not retried, and the error is returned with it.
+		if acquired {
+			heldErr = err
+			return nil
+		}
 
-		return true, err
+		return err
 	}, locker.Options)
+	if err == nil {
+		err = heldErr
+	}
 
 	return
 }
@@ -71,13 +80,13 @@ var sleep = func(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// executeWithRetry runs attempt until it succeeds, until it asks not to be retried, until it has
-// been made maxAttempts times, or until ctx is done. The context is checked before a retry only.
-// The returned error wraps the error of the last attempt and ctx.Err() once ctx is done.
-func executeWithRetry(ctx context.Context, maxAttempts int, attempt func() (retry bool, err error), opts LockerWithRetryOptions) error {
+// executeWithRetry runs attempt until it succeeds, until it has been made maxAttempts times, or
+// until ctx is done. The context is checked before a retry only. Once ctx is done, the returned
+// error wraps the error of the last attempt and ctx.Err().
+func executeWithRetry(ctx context.Context, maxAttempts int, attempt func() error, opts LockerWithRetryOptions) error {
 	for n := 1; ; n++ {
-		retry, err := attempt()
-		if err == nil || !retry || n >= maxAttempts {
+		err := attempt()
+		if err == nil || n >= maxAttempts {
 			return err
 		}
 

@@ -20,6 +20,7 @@ type fakeLocker struct {
 	acquireCalls     int
 	acquireCtx       context.Context
 	onAcquire        func()
+	acquiredWithErr  bool
 
 	releaseErr       error
 	releaseFailCalls int
@@ -34,7 +35,7 @@ func (l *fakeLocker) Acquire(ctx context.Context, _ string, _ lockgate.AcquireOp
 		l.onAcquire()
 	}
 	if l.acquireCalls <= l.acquireFailCalls {
-		return false, lockgate.LockHandle{}, l.acquireErr
+		return l.acquiredWithErr, lockgate.LockHandle{LockName: "lock"}, l.acquireErr
 	}
 
 	return true, lockgate.LockHandle{}, nil
@@ -91,11 +92,47 @@ var _ = Describe("LockerWithRetry", func() {
 			_, _, err := lockerWithRetry.Acquire(cancellableCtx, "lock", lockgate.AcquireOptions{})
 
 			Expect(err).To(MatchError(context.Canceled))
-			Expect(err).To(MatchError(ContainSubstring("connection refused")))
+			Expect(err).To(MatchError(locker.acquireErr))
 			Expect(locker.acquireCalls).To(Equal(1))
 		})
 
-		It("does not announce a retry when the context is done before it", func(ctx SpecContext) {
+		It("retries until the acquire succeeds", func(ctx SpecContext) {
+			locker := &fakeLocker{acquireErr: errors.New("connection refused"), acquireFailCalls: 2}
+			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxAcquireAttempts: 3})
+
+			acquired, _, err := lockerWithRetry.Acquire(ctx, "lock", lockgate.AcquireOptions{})
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(acquired).To(BeTrue())
+			Expect(locker.acquireCalls).To(Equal(3))
+		})
+
+		DescribeTable("makes at most MaxAcquireAttempts attempts",
+			func(ctx SpecContext, maxAcquireAttempts, expectedCalls int) {
+				locker := &fakeLocker{acquireErr: errors.New("connection refused"), acquireFailCalls: 100}
+				lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxAcquireAttempts: maxAcquireAttempts})
+
+				_, _, err := lockerWithRetry.Acquire(ctx, "lock", lockgate.AcquireOptions{})
+
+				Expect(err).To(MatchError("connection refused"))
+				Expect(locker.acquireCalls).To(Equal(expectedCalls))
+			},
+			Entry("when the limit is set", 3, 3),
+			Entry("when the limit is not set", 0, 1),
+		)
+
+		It("does not retry once a handle is returned, so that the caller can release it", func(ctx SpecContext) {
+			locker := &fakeLocker{acquireErr: errors.New("callback failed after taking the lock"), acquireFailCalls: 100, acquiredWithErr: true}
+			lockerWithRetry := newTestLockerWithRetry(locker, LockerWithRetryOptions{MaxAcquireAttempts: 3})
+
+			acquired, _, err := lockerWithRetry.Acquire(ctx, "lock", lockgate.AcquireOptions{})
+
+			Expect(err).To(MatchError(locker.acquireErr))
+			Expect(acquired).To(BeTrue())
+			Expect(locker.acquireCalls).To(Equal(1))
+		})
+
+		It("does not announce a retry when the context is done before it, naming the attempt's error", func(ctx SpecContext) {
 			cancellableCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			locker := &fakeLocker{acquireErr: errors.New("connection refused"), acquireFailCalls: 100}
@@ -108,7 +145,9 @@ var _ = Describe("LockerWithRetry", func() {
 			locker.onAcquire = cancel
 
 			_, _, err := lockerWithRetry.Acquire(cancellableCtx, "lock", lockgate.AcquireOptions{})
-			Expect(err.Error()).To(ContainSubstring("context canceled"))
+
+			Expect(err).To(MatchError(context.Canceled))
+			Expect(err).To(MatchError(locker.acquireErr))
 			Expect(warnings).To(BeEmpty())
 		})
 
