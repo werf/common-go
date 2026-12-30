@@ -2,7 +2,6 @@ package locker_with_retry
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -16,9 +15,11 @@ type LockerWithRetry struct {
 	Options LockerWithRetryOptions
 }
 
+// LockerWithRetryOptions configures the retries. Without CustomLogWarnFunc and CustomLogErrFunc the
+// messages go to the logger of the context of the call: a context without a logger in it makes
+// logboek panic, so pass one, or the custom functions.
 type LockerWithRetryOptions struct {
 	MaxAcquireAttempts int
-	MaxReleaseAttempts int
 	CustomLogWarnFunc  func(msg string)
 	CustomLogErrFunc   func(msg string)
 }
@@ -45,30 +46,16 @@ func (locker *LockerWithRetry) Acquire(ctx context.Context, lockName string, opt
 	return
 }
 
+// Release is not retried: after any error but the error of ctx, lockgate has already given the
+// lock up, and a repeated call takes the share of another holder of a shared lock. Once the error
+// of ctx is returned, call Release again with a live context.
 func (locker *LockerWithRetry) Release(ctx context.Context, lock lockgate.LockHandle) error {
-	return executeWithRetry(ctx, locker.Options.MaxReleaseAttempts, func() (retry bool, err error) {
-		err = locker.Locker.Release(ctx, lock)
-		if err != nil {
-			locker.Options.logErr(ctx, fmt.Sprintf("ERROR: unable to release lock %s %s: %s\n", lock.UUID, lock.LockName, err))
-		}
-
-		// A lost lease cannot be released by any attempt.
-		return !isLostLeaseErr(err), err
-	}, locker.Options)
-}
-
-// isLostLeaseErr matches the errors of the lockgate distributed locker for a lease that another
-// process took or released, also when the locker wraps them (nelm does). Lockgate matches them by
-// text too, as they cross its HTTP API as text; importing its distributed_locker package would pull
-// the Kubernetes client into this module.
-func isLostLeaseErr(err error) bool {
-	for ; err != nil; err = errors.Unwrap(err) {
-		if msg := err.Error(); msg == "lock already leased" || msg == "no existing lock lease found" {
-			return true
-		}
+	if err := locker.Locker.Release(ctx, lock); err != nil {
+		locker.Options.logErr(ctx, fmt.Sprintf("ERROR: unable to release lock %s %s: %s\n", lock.UUID, lock.LockName, err))
+		return err
 	}
 
-	return false
+	return nil
 }
 
 // sleep is replaced in tests.
@@ -85,9 +72,8 @@ var sleep = func(ctx context.Context, d time.Duration) error {
 }
 
 // executeWithRetry runs attempt until it succeeds, until it asks not to be retried, until it has
-// been made maxAttempts times, or until ctx is done. The context is checked before a retry only:
-// a release must reach the locker even under a done context, as lockgate stops the lease renewals
-// there. The returned error wraps ctx.Err() once ctx is done.
+// been made maxAttempts times, or until ctx is done. The context is checked before a retry only.
+// The returned error wraps the error of the last attempt and ctx.Err() once ctx is done.
 func executeWithRetry(ctx context.Context, maxAttempts int, attempt func() (retry bool, err error), opts LockerWithRetryOptions) error {
 	for n := 1; ; n++ {
 		retry, err := attempt()
@@ -96,13 +82,13 @@ func executeWithRetry(ctx context.Context, maxAttempts int, attempt func() (retr
 		}
 
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("stopped retrying after %d attempts, last error: %s: %w", n, err, ctxErr)
+			return fmt.Errorf("stopped retrying after %d attempts, last error: %w: %w", n, err, ctxErr)
 		}
 
 		seconds := rand.Intn(10) // from 0 to 10 seconds
 		opts.logWarn(ctx, fmt.Sprintf("Retrying in %d seconds (%d/%d) ...\n", seconds, n, maxAttempts))
-		if err := sleep(ctx, time.Duration(seconds)*time.Second); err != nil {
-			return fmt.Errorf("stopped retrying after %d attempts, last error: %s: %w", n, err, err)
+		if sleepErr := sleep(ctx, time.Duration(seconds)*time.Second); sleepErr != nil {
+			return fmt.Errorf("stopped retrying after %d attempts, last error: %w: %w", n, err, sleepErr)
 		}
 	}
 }
