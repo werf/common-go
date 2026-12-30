@@ -2,7 +2,6 @@ package locker_with_retry
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -14,96 +13,107 @@ import (
 type LockerWithRetry struct {
 	Locker  lockgate.Locker
 	Options LockerWithRetryOptions
-	Ctx     context.Context
 }
 
+// LockerWithRetryOptions configures the retries. Without CustomLogWarnFunc and CustomLogErrFunc the
+// messages go to the logger of the context of the call: a context without a logger in it makes
+// logboek panic, so pass one, or the custom functions.
 type LockerWithRetryOptions struct {
 	MaxAcquireAttempts int
-	MaxReleaseAttempts int
 	CustomLogWarnFunc  func(msg string)
 	CustomLogErrFunc   func(msg string)
 }
 
-func NewLockerWithRetry(ctx context.Context, locker lockgate.Locker, opts LockerWithRetryOptions) *LockerWithRetry {
-	return &LockerWithRetry{Locker: locker, Options: opts, Ctx: ctx}
+func NewLockerWithRetry(locker lockgate.Locker, opts LockerWithRetryOptions) *LockerWithRetry {
+	return &LockerWithRetry{Locker: locker, Options: opts}
 }
 
-func (locker *LockerWithRetry) Acquire(lockName string, opts lockgate.AcquireOptions) (acquired bool, handle lockgate.LockHandle, err error) {
-	executeWithRetry(locker.Ctx, locker.Options.MaxAcquireAttempts, func() error {
-		acquired, handle, err = locker.Locker.Acquire(lockName, opts)
+func (locker *LockerWithRetry) Acquire(ctx context.Context, lockName string, opts lockgate.AcquireOptions) (acquired bool, handle lockgate.LockHandle, err error) {
+	// An acquire the caller no longer waits for must not leave a lock behind.
+	if err := ctx.Err(); err != nil {
+		return false, lockgate.LockHandle{}, fmt.Errorf("acquire lock %s: %w", lockName, err)
+	}
+
+	var heldErr error
+	err = executeWithRetry(ctx, locker.Options.MaxAcquireAttempts, func() error {
+		acquired, handle, err = locker.Locker.Acquire(ctx, lockName, opts)
 		if err != nil {
-			msg := fmt.Sprintf("ERROR: unable to acquire lock %s: %s\n", lockName, err)
-			if locker.Options.CustomLogErrFunc != nil {
-				locker.Options.CustomLogErrFunc(msg)
-			} else {
-				logboek.Context(locker.Ctx).Error().LogF(msg)
-			}
+			locker.Options.logErr(ctx, fmt.Sprintf("ERROR: unable to acquire lock %s: %s\n", lockName, err))
 		}
-		return err
-	}, locker.Options)
-
-	return
-}
-
-func (locker *LockerWithRetry) Release(lock lockgate.LockHandle) (err error) {
-	executeWithRetry(locker.Ctx, locker.Options.MaxReleaseAttempts, func() error {
-		err = locker.Locker.Release(lock)
-		if err != nil {
-			msg := fmt.Sprintf("ERROR: unable to release lock %s %s: %s\n", lock.UUID, lock.LockName, err)
-			if locker.Options.CustomLogErrFunc != nil {
-				locker.Options.CustomLogErrFunc(msg)
-			} else {
-				logboek.Context(locker.Ctx).Error().LogF(msg)
-			}
-		}
-
-		if isLostLeaseErr(err) {
-			// Stop retrying: the lease is gone, so no attempt can release it.
+		// A handle returned with an error is held: it is not retried, and the error is returned with it.
+		if acquired {
+			heldErr = err
 			return nil
 		}
 
 		return err
 	}, locker.Options)
+	if err == nil {
+		err = heldErr
+	}
 
 	return
 }
 
-// isLostLeaseErr matches the errors of the lockgate distributed locker for a lease that another
-// process took or released, also when the locker wraps them (nelm does). Lockgate matches them by
-// text too, as they cross its HTTP API as text; importing its distributed_locker package would pull
-// the Kubernetes client into this module.
-func isLostLeaseErr(err error) bool {
-	for ; err != nil; err = errors.Unwrap(err) {
-		if msg := err.Error(); msg == "lock already leased" || msg == "no existing lock lease found" {
-			return true
-		}
+// Release is not retried: after any error but the error of ctx, lockgate has already given the
+// lock up, and a repeated call takes the share of another holder of a shared lock. Once the error
+// of ctx is returned, call Release again with a live context.
+func (locker *LockerWithRetry) Release(ctx context.Context, lock lockgate.LockHandle) error {
+	if err := locker.Locker.Release(ctx, lock); err != nil {
+		locker.Options.logErr(ctx, fmt.Sprintf("ERROR: unable to release lock %s %s: %s\n", lock.UUID, lock.LockName, err))
+		return err
 	}
 
-	return false
+	return nil
 }
 
 // sleep is replaced in tests.
-var sleep = time.Sleep
+var sleep = func(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 
-func executeWithRetry(ctx context.Context, maxAttempts int, executeFunc func() error, opts LockerWithRetryOptions) {
-	attempt := 1
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
-executeAttempt:
-	if err := executeFunc(); err != nil {
-		if attempt >= maxAttempts {
-			return
+// executeWithRetry runs attempt until it succeeds, until it has been made maxAttempts times, or
+// until ctx is done. The context is checked before a retry only. Once ctx is done, the returned
+// error wraps the error of the last attempt and ctx.Err().
+func executeWithRetry(ctx context.Context, maxAttempts int, attempt func() error, opts LockerWithRetryOptions) error {
+	for n := 1; ; n++ {
+		err := attempt()
+		if err == nil || n >= maxAttempts {
+			return err
+		}
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("stopped retrying after %d attempts, last error: %w: %w", n, err, ctxErr)
 		}
 
 		seconds := rand.Intn(10) // from 0 to 10 seconds
-		msg := fmt.Sprintf("Retrying in %d seconds (%d/%d) ...\n", seconds, attempt, maxAttempts)
-		if opts.CustomLogWarnFunc != nil {
-			opts.CustomLogWarnFunc(msg)
-		} else {
-			logboek.Context(ctx).Warn().LogF(msg)
+		opts.logWarn(ctx, fmt.Sprintf("Retrying in %d seconds (%d/%d) ...\n", seconds, n, maxAttempts))
+		if sleepErr := sleep(ctx, time.Duration(seconds)*time.Second); sleepErr != nil {
+			return fmt.Errorf("stopped retrying after %d attempts, last error: %w: %w", n, err, sleepErr)
 		}
-		sleep(time.Duration(seconds) * time.Second)
+	}
+}
 
-		attempt += 1
-		goto executeAttempt
+func (opts LockerWithRetryOptions) logWarn(ctx context.Context, msg string) {
+	if opts.CustomLogWarnFunc != nil {
+		opts.CustomLogWarnFunc(msg)
+	} else {
+		logboek.Context(ctx).Warn().LogF(msg)
+	}
+}
+
+func (opts LockerWithRetryOptions) logErr(ctx context.Context, msg string) {
+	if opts.CustomLogErrFunc != nil {
+		opts.CustomLogErrFunc(msg)
+	} else {
+		logboek.Context(ctx).Error().LogF(msg)
 	}
 }
