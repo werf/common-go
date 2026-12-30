@@ -53,6 +53,9 @@ func newTestLockerWithRetry(locker lockgate.Locker, opts LockerWithRetryOptions)
 	return NewLockerWithRetry(locker, opts)
 }
 
+// realSleep is the sleep of the package itself, which the suite replaces with a no-op.
+var realSleep = sleep
+
 var _ = Describe("LockerWithRetry", func() {
 	BeforeEach(func() {
 		DeferCleanup(func(s func(context.Context, time.Duration) error) { sleep = s }, sleep)
@@ -186,12 +189,12 @@ var _ = Describe("LockerWithRetry", func() {
 		})
 	})
 
-	Describe("sleepWithContext", func() {
+	Describe("sleep", func() {
 		It("returns as soon as the context is done", func() {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 
-			Expect(sleepWithContext(ctx, time.Hour)).To(MatchError(context.Canceled))
+			Expect(realSleep(ctx, time.Hour)).To(MatchError(context.Canceled))
 		})
 	})
 })
